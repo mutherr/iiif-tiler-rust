@@ -35,8 +35,8 @@ impl IIIFImage {
         self.image.height() as i32
     }
 
-    pub fn get_image(&self) -> DynamicImage {
-        self.image.clone()
+    pub fn get_image(&self) -> &DynamicImage {
+        &self.image
     }
 }
 
@@ -56,10 +56,9 @@ fn load_image(img_path: &str) -> Result<(DynamicImage, String), Error> {
     let reader = BufReader::new(file);
 
     // read in the image and convert it to rbg8
-    let img = ImageReader::new(reader)
-        .with_guessed_format()?
-        .decode()?
-        .into_rgb8();
+    let mut reader = ImageReader::new(reader).with_guessed_format()?;
+    reader.limits(image::Limits::no_limits());
+    let img = reader.decode()?.into_rgb8();
     let rgb_img = DynamicImage::ImageRgb8(img);
 
     // extract the file name as the image id

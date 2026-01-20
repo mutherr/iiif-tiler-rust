@@ -1,11 +1,13 @@
-use std::fs::create_dir_all;
-use std::path::{Path, PathBuf};
-
 use crate::image_info::ImageInfo;
 use crate::info_json::{IIIFVersion, InfoJSON};
 use anyhow::{Error, Result};
+use fast_image_resize::{images::Image, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::DynamicImage;
+use jpeg_encoder::{ColorType, Encoder};
 use log::info;
+use std::fs::{create_dir_all, File};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
 
 pub struct Tiler<'a> {
     image: &'a ImageInfo<'a>,
@@ -37,20 +39,43 @@ impl<'a> Tiler<'a> {
     }
 
     fn _generate_sizes(&self, image_dir: &str) -> Result<(), Error> {
-        for size in self.image.get_sizes() {
-            let size_str = format!("{},", size.0);
-            let scaled_image = self.image.get_image().get_image().resize(
-                size.0 as u32,
-                size.1 as u32,
-                image::imageops::FilterType::Nearest,
-            );
+        // Get source image as RGB8
+        let src_image = self.image.get_image().get_image().to_rgb8();
+        let src_width = src_image.width();
+        let src_height = src_image.height();
 
+        // Create source image for fast_image_resize
+        let src_fr_image =
+            Image::from_vec_u8(src_width, src_height, src_image.into_raw(), PixelType::U8x3)
+                .map_err(|e| Error::msg(format!("Failed to create source image: {}", e)))?;
+
+        // Create resizer with bilinear algorithm (fast, good quality)
+        let mut resizer = Resizer::new();
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(
+            fast_image_resize::FilterType::Bilinear,
+        ));
+
+        for size in self.image.get_sizes() {
+            let dst_width = size.0 as u32;
+            let dst_height = size.1 as u32;
+
+            // Create destination image
+            let mut dst_image = Image::new(dst_width, dst_height, PixelType::U8x3);
+
+            // Perform resize
+            resizer
+                .resize(&src_fr_image, &mut dst_image, Some(&options))
+                .map_err(|e| Error::msg(format!("Failed to resize image: {}", e)))?;
+
+            let size_str = format!("{},", size.0);
             let output_path = PathBuf::from(image_dir)
                 .join("full")
-                .join(size_str)
+                .join(&size_str)
                 .join("0")
                 .join("default.jpg");
-            save_image(&scaled_image, &output_path)?;
+
+            save_rgb_jpeg(dst_image.buffer(), dst_width, dst_height, &output_path)?;
+
             if size.0 == self.image.get_width() && size.1 == self.image.get_height() {
                 let max_full_str = if *self.version == IIIFVersion::VERSION3 {
                     "max"
@@ -62,13 +87,19 @@ impl<'a> Tiler<'a> {
                     .join(max_full_str)
                     .join("0")
                     .join("default.jpg");
-                save_image(&scaled_image, &output_path)?;
+                save_rgb_jpeg(dst_image.buffer(), dst_width, dst_height, &output_path)?;
             }
         }
         Ok(())
     }
 
     fn _generate_scale_tiles(&self, p_image_dir: &str) -> Result<(), Error> {
+        // Create resizer once and reuse
+        let mut resizer = Resizer::new();
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(
+            fast_image_resize::FilterType::Bilinear,
+        ));
+
         for scale in self.image.get_scale_factors() {
             //height in units of scale rather than px
             let t_scale_level_width = (self.image.get_width() as f32 / scale as f32).floor() as i32;
@@ -127,13 +158,9 @@ impl<'a> Tiler<'a> {
                     };
 
                     let t_output_file = PathBuf::from(format!("{}/{}", p_image_dir, url));
-                    if let Some(parent_dir) = t_output_file.parent() {
-                        if let Err(e) = create_dir_all(parent_dir) {
-                            eprintln!("Failed to create directory {}: {}", parent_dir.display(), e)
-                        }
-                    }
 
-                    let tile_image = self
+                    // Crop the tile from the source image (using image crate's crop_imm for zero-copy view)
+                    let cropped = self
                         .image
                         .get_image()
                         .get_image()
@@ -143,39 +170,61 @@ impl<'a> Tiler<'a> {
                             scaled_tile_width as u32,
                             scaled_tile_height as u32,
                         )
-                        .into_rgb8();
+                        .to_rgb8();
 
-                    let scaled_image = if tile_image.width() == tiled_width_calc as u32
-                        && tile_image.height() == tiled_height_calc as u32
-                    {
-                        // No resize needed, use original image
-                        DynamicImage::ImageRgb8(tile_image)
+                    let src_width = cropped.width();
+                    let src_height = cropped.height();
+                    let dst_width = tiled_width_calc as u32;
+                    let dst_height = tiled_height_calc as u32;
+
+                    // Check if resize is needed
+                    if src_width == dst_width && src_height == dst_height {
+                        // No resize needed, save directly
+                        match save_rgb_jpeg(cropped.as_raw(), src_width, src_height, &t_output_file)
+                        {
+                            Ok(_) => {}
+                            Err(e) => {
+                                eprintln!(
+                                    "Failed to write: '{:?}' ({},{}) - Error: {}",
+                                    t_output_file.display(),
+                                    src_width,
+                                    src_height,
+                                    e
+                                );
+                            }
+                        }
                     } else {
-                        // Choose filter type based on target dimensions
-                        let filter_type = if tiled_width_calc > 3 && tiled_height_calc > 3 {
-                            image::imageops::FilterType::CatmullRom
-                        } else {
-                            image::imageops::FilterType::Lanczos3
-                        };
-
-                        // Resize with selected filter type
-                        DynamicImage::ImageRgb8(tile_image).resize(
-                            tiled_width_calc as u32,
-                            tiled_height_calc as u32,
-                            filter_type,
+                        // Resize needed - use fast_image_resize
+                        let src_fr_image = Image::from_vec_u8(
+                            src_width,
+                            src_height,
+                            cropped.into_raw(),
+                            PixelType::U8x3,
                         )
-                    };
+                        .map_err(|e| Error::msg(format!("Failed to create source image: {}", e)))?;
 
-                    match scaled_image.save(&t_output_file) {
-                        Ok(_) => {}
-                        Err(e) => {
-                            eprintln!(
-                                "Failed to write: '{:?}' ({},{}) - Error: {}",
-                                t_output_file.display(),
-                                scaled_image.width(),
-                                scaled_image.height(),
-                                e
-                            );
+                        let mut dst_image = Image::new(dst_width, dst_height, PixelType::U8x3);
+
+                        resizer
+                            .resize(&src_fr_image, &mut dst_image, Some(&options))
+                            .map_err(|e| Error::msg(format!("Failed to resize image: {}", e)))?;
+
+                        match save_rgb_jpeg(
+                            dst_image.buffer(),
+                            dst_width,
+                            dst_height,
+                            &t_output_file,
+                        ) {
+                            Ok(_) => {}
+                            Err(e) => {
+                                eprintln!(
+                                    "Failed to write: '{:?}' ({},{}) - Error: {}",
+                                    t_output_file.display(),
+                                    dst_width,
+                                    dst_height,
+                                    e
+                                );
+                            }
                         }
                     }
                 }
@@ -202,14 +251,39 @@ impl<'a> Tiler<'a> {
     }
 }
 
-// helper function for image saving
+// Fast JPEG saving using jpeg-encoder with SIMD
+fn save_rgb_jpeg(rgb_data: &[u8], width: u32, height: u32, path: &Path) -> Result<(), Error> {
+    if let Some(parent_dir) = path.parent() {
+        create_dir_all(parent_dir)
+            .map_err(|_e| Error::msg(format!("Failed to create directory: {:?}", parent_dir)))?;
+    }
+
+    let file = File::create(path)
+        .map_err(|e| Error::msg(format!("Failed to create file {:?}: {}", path, e)))?;
+    let mut writer = BufWriter::new(file);
+
+    // Use jpeg-encoder with quality 80 (good balance of quality and speed)
+    let encoder = Encoder::new(&mut writer, 80);
+    encoder
+        .encode(rgb_data, width as u16, height as u16, ColorType::Rgb)
+        .map_err(|e| Error::msg(format!("Failed to encode JPEG {:?}: {}", path, e)))?;
+
+    Ok(())
+}
+
+// Keep the old save_image for compatibility if needed elsewhere
+#[allow(dead_code)]
 fn save_image(image: &DynamicImage, path: &Path) -> Result<(), Error> {
     if let Some(parent_dir) = path.parent() {
         create_dir_all(parent_dir)
             .map_err(|_e| Error::msg(format!("Failed to create directory: {:?}", parent_dir)))?;
     }
 
+    let file = File::create(path)
+        .map_err(|e| Error::msg(format!("Failed to create file {:?}: {}", path, e)))?;
+    let mut writer = BufWriter::new(file);
+
     image
-        .save(path)
-        .map_err(|_e| Error::msg(format!("Failed to save image: {:?}", path)))
+        .write_to(&mut writer, image::ImageFormat::Jpeg)
+        .map_err(|e| Error::msg(format!("Failed to save image {:?}: {}", path, e)))
 }
