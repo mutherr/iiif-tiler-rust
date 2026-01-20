@@ -1,11 +1,11 @@
-use std::fs::create_dir_all;
-use std::path::{Path, PathBuf};
-
 use crate::image_info::ImageInfo;
 use crate::info_json::{IIIFVersion, InfoJSON};
 use anyhow::{Error, Result};
-use image::DynamicImage;
+use image::{DynamicImage, GenericImageView};
 use log::info;
+use std::fs::{create_dir_all, File};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
 
 pub struct Tiler<'a> {
     image: &'a ImageInfo<'a>,
@@ -127,46 +127,38 @@ impl<'a> Tiler<'a> {
                     };
 
                     let t_output_file = PathBuf::from(format!("{}/{}", p_image_dir, url));
-                    if let Some(parent_dir) = t_output_file.parent() {
-                        if let Err(e) = create_dir_all(parent_dir) {
-                            eprintln!("Failed to create directory {}: {}", parent_dir.display(), e)
-                        }
-                    }
+                    let view = self.image.get_image().get_image().view(
+                        tile_x as u32,
+                        tile_y as u32,
+                        scaled_tile_width as u32,
+                        scaled_tile_height as u32,
+                    );
 
-                    let tile_image = self
-                        .image
-                        .get_image()
-                        .get_image()
-                        .crop_imm(
-                            tile_x as u32,
-                            tile_y as u32,
-                            scaled_tile_width as u32,
-                            scaled_tile_height as u32,
-                        )
-                        .into_rgb8();
-
-                    let scaled_image = if tile_image.width() == tiled_width_calc as u32
-                        && tile_image.height() == tiled_height_calc as u32
+                    let scaled_image = if view.width() == tiled_width_calc as u32
+                        && view.height() == tiled_height_calc as u32
                     {
-                        // No resize needed, use original image
-                        DynamicImage::ImageRgb8(tile_image)
+                        // No resize needed, use crop
+                        DynamicImage::ImageRgb8(
+                            image::DynamicImage::ImageRgba8(view.to_image()).into_rgb8(),
+                        )
                     } else {
                         // Choose filter type based on target dimensions
-                        let filter_type = if tiled_width_calc > 3 && tiled_height_calc > 3 {
-                            image::imageops::FilterType::CatmullRom
-                        } else {
-                            image::imageops::FilterType::Lanczos3
-                        };
+                        let filter_type = image::imageops::FilterType::Triangle;
 
-                        // Resize with selected filter type
-                        DynamicImage::ImageRgb8(tile_image).resize(
+                        // Resize with selected filter type - resize takes a reference to GenericImageView
+                        // which view implements, so we don't need to allocate an intermediate buffer
+                        let resized_buffer = image::imageops::resize(
+                            &*view,
                             tiled_width_calc as u32,
                             tiled_height_calc as u32,
                             filter_type,
-                        )
+                        );
+                        // The resize operation on an RGBA view (which view is) returns an RGBA buffer
+                        // We need to convert it to RGB8 for saving as JPEG usually
+                        DynamicImage::ImageRgba8(resized_buffer).into_rgb8().into()
                     };
 
-                    match scaled_image.save(&t_output_file) {
+                    match save_image(&scaled_image, &t_output_file) {
                         Ok(_) => {}
                         Err(e) => {
                             eprintln!(
@@ -209,7 +201,11 @@ fn save_image(image: &DynamicImage, path: &Path) -> Result<(), Error> {
             .map_err(|_e| Error::msg(format!("Failed to create directory: {:?}", parent_dir)))?;
     }
 
+    let file = File::create(path)
+        .map_err(|e| Error::msg(format!("Failed to create file {:?}: {}", path, e)))?;
+    let mut writer = BufWriter::new(file);
+
     image
-        .save(path)
-        .map_err(|_e| Error::msg(format!("Failed to save image: {:?}", path)))
+        .write_to(&mut writer, image::ImageFormat::Jpeg)
+        .map_err(|e| Error::msg(format!("Failed to save image {:?}: {}", path, e)))
 }
