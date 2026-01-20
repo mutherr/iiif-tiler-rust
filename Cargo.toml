@@ -4,15 +4,15 @@ version = "1.0.0"
 edition = "2021"
 
 [dependencies]
-anyhow = "1.0.95"
-clap = { version = "4.5.23", features = ["derive"] }
+anyhow = "1.0.100"
+clap = { version = "4.5.54", features = ["derive"] }
 derive = "1.0.0"
 features = "0.10.0"
-image = "0.25.5"
-log = "0.4.27"
+image = "0.25.9"
+log = "0.4.29"
 pretty_env_logger = "0.5.0"
-serde = "1.0.215"
-serde_json = {version = "1.0.133", features = ["preserve_order"]}
+serde = "1.0.228"
+serde_json = { version = "1.0.149", features = ["preserve_order"] }
 
 
 [dev-dependencies]
