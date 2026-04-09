@@ -27,6 +27,6 @@ and supports the following options
   -V, --version                      Print version
 ```
 
-The tiler supports jpg/jpeg, png, bmp, and tiff format images
+The tiler supports jpg, png, bmp, and tiff format images
 
 If you have feedback or questions, feel free to reach out to me at ryan_muthefas.harvard.edu.
